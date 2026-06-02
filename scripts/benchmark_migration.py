@@ -30,7 +30,7 @@ from flask import current_app
 from flask_appbuilder import Model
 from flask_migrate import downgrade, upgrade
 from progress.bar import ChargingBar
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.ext.automap import automap_base
 
 from superset import db
@@ -44,11 +44,11 @@ def import_migration_script(filepath: Path) -> ModuleType:
     Import migration script as if it were a module.
     """
     spec = importlib.util.spec_from_file_location(filepath.stem, filepath)
-    if spec:
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)  # type: ignore
-        return module
-    raise Exception(f"No module spec found in location: `{str(filepath)}`")
+    if spec is None or spec.loader is None:
+        raise ImportError(f"No module spec found in location: `{filepath}`")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def extract_modified_tables(module: ModuleType) -> set[str]:
@@ -61,8 +61,8 @@ def extract_modified_tables(module: ModuleType) -> set[str]:
     """
 
     tables: set[str] = set()
-    for function in {"upgrade", "downgrade"}:
-        source = getsource(getattr(module, function))
+    for function_name in ("upgrade", "downgrade"):
+        source = getsource(getattr(module, function_name))
         tables.update(re.findall(r'alter_table\(\s*"(\w+?)"\s*\)', source, re.DOTALL))
         tables.update(re.findall(r'add_column\(\s*"(\w+?)"\s*,', source, re.DOTALL))
         tables.update(re.findall(r'drop_column\(\s*"(\w+?)"\s*,', source, re.DOTALL))
@@ -70,33 +70,32 @@ def extract_modified_tables(module: ModuleType) -> set[str]:
     return tables
 
 
-def find_models(module: ModuleType) -> list[type[Model]]:  # noqa: C901
-    """
-    Find all models in a migration script.
-    """
-    models: list[type[Model]] = []
-    tables = extract_modified_tables(module)
-
-    # add models defined explicitly in the migration script
+def _collect_tables_from_module_objects(module: ModuleType) -> set[str]:
+    """Traverse module-level objects to discover tables referenced via __tablename__."""
+    tables: set[str] = set()
     queue = list(module.__dict__.values())
     while queue:
         obj = queue.pop()
-        if hasattr(obj, "__tablename__"):
-            tables.add(obj.__tablename__)
+        tablename = getattr(obj, "__tablename__", None)
+        if tablename is not None:
+            tables.add(tablename)
         elif isinstance(obj, list):
             queue.extend(obj)
         elif isinstance(obj, dict):
             queue.extend(obj.values())
+    return tables
 
-    # build models by automapping the existing tables, instead of using current
-    # code; this is needed for migrations that modify schemas (eg, add a column),
-    # where the current model is out-of-sync with the existing table after a
-    # downgrade
+
+def _build_models_from_tables(tables: set[str]) -> list[type[Model]]:
+    """Build automapped SQLAlchemy models for the given table names,
+    following foreign key references to include related tables."""
     sqlalchemy_uri = current_app.config["SQLALCHEMY_DATABASE_URI"]
     engine = create_engine(sqlalchemy_uri)
     Base = automap_base()  # noqa: N806
     Base.prepare(engine, reflect=True)
-    seen = set()
+
+    models: list[type[Model]] = []
+    seen: set[str] = set()
     while tables:
         table = tables.pop()
         seen.add(table)
@@ -107,30 +106,101 @@ def find_models(module: ModuleType) -> list[type[Model]]:  # noqa: C901
         model.__tablename__ = table
         models.append(model)
 
-        # add other models referenced in foreign keys
         inspector = inspect(model)
         for column in inspector.columns.values():
             for foreign_key in column.foreign_keys:
-                table = foreign_key.column.table.name
-                if table not in seen:
-                    tables.add(table)
+                fk_table = foreign_key.column.table.name
+                if fk_table not in seen:
+                    tables.add(fk_table)
+    return models
 
-    # sort topologically so we can create entities in order and
-    # maintain relationships (eg, create a database before creating
-    # a slice)
+
+def _sort_models_topologically(models: list[type[Model]]) -> list[type[Model]]:
+    """Sort models in topological order based on foreign key dependencies."""
     sorter: TopologicalSorter[Any] = TopologicalSorter()
     for model in models:
         inspector = inspect(model)
-        dependent_tables: list[str] = []
-        for column in inspector.columns.values():
-            for foreign_key in column.foreign_keys:
-                if foreign_key.column.table.name != model.__tablename__:
-                    dependent_tables.append(foreign_key.column.table.name)
+        dependent_tables = [
+            foreign_key.column.table.name
+            for column in inspector.columns.values()
+            for foreign_key in column.foreign_keys
+            if foreign_key.column.table.name != model.__tablename__
+        ]
         sorter.add(model.__tablename__, *dependent_tables)
     order = list(sorter.static_order())
-    models.sort(key=lambda model: order.index(model.__tablename__))
+    return sorted(models, key=lambda m: order.index(m.__tablename__))
 
-    return models
+
+def find_models(module: ModuleType) -> list[type[Model]]:
+    """
+    Find all models in a migration script.
+    """
+    tables = extract_modified_tables(module)
+    tables.update(_collect_tables_from_module_objects(module))
+    models = _build_models_from_tables(tables)
+    return _sort_models_topologically(models)
+
+
+def _get_current_revision() -> str | None:
+    """Retrieve the current Alembic migration revision from the database."""
+    return db.session.execute(text("SELECT version_num FROM alembic_version")).scalar()
+
+
+def _add_model_entities(
+    model: type[Model],
+    count: int,
+) -> list[Model]:
+    """Generate sample entities for a model and persist them."""
+    entities: list[Model] = []
+    click.echo(f"- Adding {count} entities to the {model.__name__} model")
+    bar = ChargingBar("Processing", max=count)
+    try:
+        for entity in add_sample_rows(model, count):
+            entities.append(entity)
+            bar.next()
+    except Exception:
+        db.session.rollback()
+        raise
+    bar.finish()
+    db.session.add_all(entities)
+    db.session.commit()
+    return entities
+
+
+def _run_scaled_benchmarks(
+    models: list[type[Model]],
+    model_rows: dict[type[Model], int],
+    down_revision: str,
+    revision: str,
+    limit: int,
+    auto_cleanup: bool,
+) -> tuple[dict[str, float], dict[type[Model], list[Model]]]:
+    """Run upgrade benchmarks at increasing entity counts (10, 100, 1000, ...)."""
+    results: dict[str, float] = {}
+    new_models: dict[type[Model], list[Model]] = defaultdict(list)
+    min_entities = 10
+
+    while min_entities <= limit:
+        downgrade(revision=down_revision)
+        click.echo(f"Running with at least {min_entities} entities of each model")
+        for model in models:
+            missing = min_entities - model_rows[model]
+            if missing > 0:
+                entities = _add_model_entities(model, missing)
+                model_rows[model] = min_entities
+                if auto_cleanup:
+                    new_models[model].extend(entities)
+
+        start = time.time()
+        upgrade(revision=revision)
+        duration = time.time() - start
+        click.echo(
+            f"Migration for {min_entities}+ entities took: {duration:.2f} seconds"
+        )
+        results[f"{min_entities}+"] = duration
+        min_entities *= 10
+
+    return results, new_models
 
 
 @click.command()
@@ -138,25 +208,26 @@ def find_models(module: ModuleType) -> list[type[Model]]:  # noqa: C901
 @click.option("--limit", default=1000, help="Maximum number of entities.")
 @click.option("--force", is_flag=True, help="Do not prompt for confirmation.")
 @click.option("--no-auto-cleanup", is_flag=True, help="Do not remove created models.")
-def main(  # noqa: C901
-    filepath: str, limit: int = 1000, force: bool = False, no_auto_cleanup: bool = False
+def main(
+    filepath: str,
+    limit: int = 1000,
+    force: bool = False,
+    no_auto_cleanup: bool = False,
 ) -> None:
     auto_cleanup = not no_auto_cleanup
-    print(f"Importing migration script: {filepath}")
+    click.echo(f"Importing migration script: {filepath}")
     module = import_migration_script(Path(filepath))
 
     revision: str = getattr(module, "revision", "")
     down_revision: str = getattr(module, "down_revision", "")
     if not revision or not down_revision:
-        raise Exception(
+        raise ValueError(
             "Not a valid migration script, couldn't find down_revision/revision"
         )
 
-    print(f"Migration goes from {down_revision} to {revision}")
-    current_revision = db.engine.execute(
-        "SELECT version_num FROM alembic_version"
-    ).scalar()
-    print(f"Current version of the DB is {current_revision}")
+    click.echo(f"Migration goes from {down_revision} to {revision}")
+    current_revision = _get_current_revision()
+    click.echo(f"Current version of the DB is {current_revision}")
 
     if current_revision != down_revision:
         if not force:
@@ -168,62 +239,38 @@ def main(  # noqa: C901
             )
         downgrade(revision=down_revision)
 
-    print("\nIdentifying models used in the migration:")
+    click.echo("\nIdentifying models used in the migration:")
     models = find_models(module)
     model_rows: dict[type[Model], int] = {}
     for model in models:
         rows = db.session.query(model).count()
-        print(f"- {model.__name__} ({rows} rows in table {model.__tablename__})")
+        click.echo(f"- {model.__name__} ({rows} rows in table {model.__tablename__})")
         model_rows[model] = rows
 
-    print("Benchmarking migration")
-    results: dict[str, float] = {}
+    click.echo("Benchmarking migration")
     start = time.time()
     upgrade(revision=revision)
     duration = time.time() - start
-    results["Current"] = duration
-    print(f"Migration on current DB took: {duration:.2f} seconds")
+    click.echo(f"Migration on current DB took: {duration:.2f} seconds")
 
-    min_entities = 10
-    new_models: dict[type[Model], list[Model]] = defaultdict(list)
-    while min_entities <= limit:
-        downgrade(revision=down_revision)
-        print(f"Running with at least {min_entities} entities of each model")
-        for model in models:
-            missing = min_entities - model_rows[model]
-            if missing > 0:
-                entities: list[Model] = []
-                print(f"- Adding {missing} entities to the {model.__name__} model")
-                bar = ChargingBar("Processing", max=missing)
-                try:
-                    for entity in add_sample_rows(model, missing):
-                        entities.append(entity)
-                        bar.next()
-                except Exception:
-                    db.session.rollback()
-                    raise
-                bar.finish()
-                model_rows[model] = min_entities
-                db.session.add_all(entities)
-                db.session.commit()
+    results: dict[str, float] = {"Current": duration}
+    scaled_results, new_models = _run_scaled_benchmarks(
+        models,
+        model_rows,
+        down_revision,
+        revision,
+        limit,
+        auto_cleanup,
+    )
+    results.update(scaled_results)
 
-                if auto_cleanup:
-                    new_models[model].extend(entities)
-        start = time.time()
-        upgrade(revision=revision)
-        duration = time.time() - start
-        print(f"Migration for {min_entities}+ entities took: {duration:.2f} seconds")
-        results[f"{min_entities}+"] = duration
-        min_entities *= 10
-
-    print("\nResults:\n")
+    click.echo("\nResults:\n")
     for label, duration in results.items():
-        print(f"{label}: {duration:.2f} s")
+        click.echo(f"{label}: {duration:.2f} s")
 
     if auto_cleanup:
-        print("Cleaning up DB")
-        # delete in reverse order of creation to handle relationships
-        for model, entities in list(new_models.items())[::-1]:
+        click.echo("Cleaning up DB")
+        for model, entities in reversed(new_models.items()):
             db.session.query(model).filter(
                 model.id.in_(entity.id for entity in entities)
             ).delete(synchronize_session=False)
@@ -232,7 +279,7 @@ def main(  # noqa: C901
     if current_revision != revision and not force:
         click.confirm(f"\nRevert DB to {revision}?", abort=True)
         upgrade(revision=revision)
-        print("Reverted")
+        click.echo("Reverted")
 
 
 if __name__ == "__main__":
