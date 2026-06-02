@@ -27,8 +27,7 @@ import {
 } from './requests';
 
 export const ENDPOINTS = {
-  DASHBOARD_EMBEDDED: (idOrSlug: string | number) =>
-    `api/v1/dashboard/${idOrSlug}/embedded`,
+  DASHBOARD_EMBEDDED: 'api/v1/dashboard/',
   EMBEDDED_DASHBOARD: 'api/v1/embedded_dashboard/',
 } as const;
 
@@ -63,7 +62,7 @@ export async function apiGetEmbeddedDashboard(
   idOrSlug: string | number,
   options?: ApiRequestOptions,
 ): Promise<APIResponse> {
-  return apiGet(page, ENDPOINTS.DASHBOARD_EMBEDDED(idOrSlug), options);
+  return apiGet(page, `${ENDPOINTS.DASHBOARD_EMBEDDED}${idOrSlug}/embedded`, options);
 }
 
 /**
@@ -82,7 +81,7 @@ export async function apiPostEmbeddedDashboard(
 ): Promise<APIResponse> {
   return apiPost(
     page,
-    ENDPOINTS.DASHBOARD_EMBEDDED(idOrSlug),
+    `${ENDPOINTS.DASHBOARD_EMBEDDED}${idOrSlug}/embedded`,
     requestBody,
     options,
   );
@@ -104,7 +103,7 @@ export async function apiPutEmbeddedDashboard(
 ): Promise<APIResponse> {
   return apiPut(
     page,
-    ENDPOINTS.DASHBOARD_EMBEDDED(idOrSlug),
+    `${ENDPOINTS.DASHBOARD_EMBEDDED}${idOrSlug}/embedded`,
     requestBody,
     options,
   );
@@ -122,7 +121,7 @@ export async function apiDeleteEmbeddedDashboard(
   idOrSlug: string | number,
   options?: ApiRequestOptions,
 ): Promise<APIResponse> {
-  return apiDelete(page, ENDPOINTS.DASHBOARD_EMBEDDED(idOrSlug), options);
+  return apiDelete(page, `${ENDPOINTS.DASHBOARD_EMBEDDED}${idOrSlug}/embedded`, options);
 }
 
 /**
