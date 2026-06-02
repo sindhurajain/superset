@@ -32,6 +32,18 @@ export interface EmbeddedConfig {
   dashboard_id: string;
 }
 
+interface EmbeddedConfigResponse {
+  result: EmbeddedConfig;
+}
+
+interface LoginResponse {
+  access_token: string;
+}
+
+interface GuestTokenResponse {
+  token: string;
+}
+
 /**
  * Enable embedding on a dashboard and return the embedded UUID.
  * Uses PUT (upsert) to preserve UUID across repeated calls.
@@ -50,8 +62,8 @@ export async function apiEnableEmbedding(
     `${DASHBOARD_ENDPOINTS.DASHBOARD}${dashboardIdOrSlug}/embedded`,
     { allowed_domains: allowedDomains },
   );
-  const body = await response.json();
-  return body.result as EmbeddedConfig;
+  const body: EmbeddedConfigResponse = await response.json();
+  return body.result;
 }
 
 /**
@@ -81,7 +93,7 @@ export async function getAccessToken(
     },
     { allowMissingCsrf: true },
   );
-  const loginBody = await loginResponse.json();
+  const loginBody: LoginResponse = await loginResponse.json();
   return loginBody.access_token;
 }
 
@@ -128,6 +140,6 @@ export async function getGuestToken(
     },
     { headers: { Authorization: `Bearer ${accessToken}` } },
   );
-  const guestBody = await guestResponse.json();
+  const guestBody: GuestTokenResponse = await guestResponse.json();
   return guestBody.token;
 }
